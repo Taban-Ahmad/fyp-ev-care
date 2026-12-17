@@ -1,13 +1,34 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import './Dashboard.css';
 
 export default function Dashboard({ user, onLogout }) {
-  const [activeTab, setActiveTab] = useState('overview');
+  const [activeTab, setActiveTab] = useState('Overview');
+  const [role, setRole] = useState('Owner');
   const [emergencyModalOpen, setEmergencyModalOpen] = useState(false);
   const [mechanicModalOpen, setMechanicModalOpen] = useState(false);
   const [emergencyType, setEmergencyType] = useState('Towing');
   const [issueDescription, setIssueDescription] = useState('');
   const [bookingStatus, setBookingStatus] = useState(null);
+
+  useEffect(() => {
+    // Render chart bars when Overview tab is active
+    if (activeTab === 'Overview') {
+      const revenue = [40, 55, 45, 68, 60, 80, 70, 78];
+      const chart = document.getElementById('chart');
+      if (chart) {
+        chart.innerHTML = '';
+        revenue.forEach((h) => {
+          const wrap = document.createElement('div');
+          wrap.className = 'bar-wrap';
+          const bar = document.createElement('div');
+          bar.className = 'bar';
+          bar.style.height = h + '%';
+          wrap.appendChild(bar);
+          chart.appendChild(wrap);
+        });
+      }
+    }
+  }, [activeTab]);
 
   const handleEmergencySubmit = (e) => {
     e.preventDefault();
@@ -33,219 +54,212 @@ export default function Dashboard({ user, onLogout }) {
     setMechanicModalOpen(false);
   };
 
+  const navItems = [
+    { name: 'Executive Overview', icon: '▦' },
+    { name: 'Branches', icon: '◻' },
+    { name: 'Live Tracking', icon: '◎' },
+    { name: 'Tracking History', icon: '◷' },
+    { name: 'Location Policies', icon: '◆' },
+    { name: 'Managers & Staff', icon: '◻' },
+    { name: 'Revenue', icon: '◻' },
+    { name: 'Service Performance', icon: '◻' },
+    { name: 'Customers', icon: '◻' },
+    { name: 'Access Control', icon: '🔒' },
+    { name: 'Audit Logs', icon: '◻' },
+    { name: 'Settings', icon: '◻' },
+    { name: 'EV Garage & Bookings', icon: '🚗' }
+  ];
+
   return (
-    <div className="dashboard-container">
-      {/* Sidebar / Navigation */}
-      <aside className="dashboard-sidebar">
-        <div className="sidebar-brand">
-          <h2>⚡ EV Care</h2>
-          <span>Smart Mobility Platform</span>
+    <div className="app">
+      {/* Sidebar */}
+      <aside className="sidebar">
+        <div className="logo">
+          <div className="logo-name">⚡ EV-Care</div>
+          <div className="logo-tag">SYSTEM · V5 TRACKING</div>
         </div>
-        <nav className="sidebar-nav">
-          <button 
-            className={activeTab === 'overview' ? 'nav-item active' : 'nav-item'} 
-            onClick={() => setActiveTab('overview')}
-          >
-            📊 Executive Dashboard
-          </button>
-          <button 
-            className={activeTab === 'garage' ? 'nav-item active' : 'nav-item'} 
-            onClick={() => setActiveTab('garage')}
-          >
-            🚗 My EV Garage
-          </button>
-          <button 
-            className={activeTab === 'bookings' ? 'nav-item active' : 'nav-item'} 
-            onClick={() => setActiveTab('bookings')}
-          >
-            🛠️ Active Bookings & Tracking
-          </button>
-          <button 
-            className={activeTab === 'history' ? 'nav-item active' : 'nav-item'} 
-            onClick={() => setActiveTab('history')}
-          >
-            📄 Service Reports & Invoices
-          </button>
+
+        <nav className="nav">
+          {navItems.map((item) => (
+            <a 
+              key={item.name}
+              href={`#${item.name}`} 
+              className={activeTab === item.name ? 'active' : ''}
+              onClick={(e) => { e.preventDefault(); setActiveTab(item.name); }}
+            >
+              <span className="icon">{item.icon}</span> {item.name}
+            </a>
+          ))}
         </nav>
-        <div className="sidebar-footer">
-          <div className="user-info">
-            <p className="user-name">{user?.name || 'EV Owner'}</p>
-            <p className="user-email">{user?.email || 'owner@evcare.com'}</p>
+
+        <div className="sidebar-note">
+          🔒 <strong>Role-based navigation</strong><br />
+          Each role sees only its permitted modules.
+          <div style={{ marginTop: '10px' }}>
+            <button onClick={onLogout} className="btn-primary" style={{ padding: '6px 10px', fontSize: '12px' }}>
+              Sign Out ({user?.name || 'User'})
+            </button>
           </div>
-          <button onClick={onLogout} className="logout-btn">Sign Out</button>
         </div>
       </aside>
 
-      {/* Main Content Area */}
-      <main className="dashboard-main">
-        <header className="main-header">
+      {/* Main */}
+      <div className="main">
+        <header className="topbar">
           <div>
-            <h1>{activeTab === 'overview' && 'Dashboard Overview'}
-                {activeTab === 'garage' && 'My EV Garage & Vehicle Management'}
-                {activeTab === 'bookings' && 'Active Bookings & Live Tracking'}
-                {activeTab === 'history' && 'Service History & Invoices'}
-            </h1>
-            <p>Welcome back! Connected to EV Care Mobility Network.</p>
+            <h1>Portal · {activeTab}</h1>
+            <div className="crumb">EV-Care System · Pakistan (LoggedIn: {user?.email})</div>
           </div>
-          <div className="header-actions">
-            <button className="sos-btn" onClick={() => setEmergencyModalOpen(true)}>
+          <div className="topbar-right">
+            <button className="btn-chip" style={{ background: '#ef4444', color: '#fff' }} onClick={() => setEmergencyModalOpen(true)}>
               🚨 Emergency SOS
             </button>
+            <label htmlFor="roleSelect">Preview role</label>
+            <select id="roleSelect" value={role} onChange={(e) => setRole(e.target.value)}>
+              <option>Owner</option>
+              <option>Manager</option>
+              <option>Staff</option>
+              <option>Mechanic</option>
+              <option>Customer</option>
+            </select>
+            <div className="avatar">{(user?.name || 'OW').slice(0, 2).toUpperCase()}</div>
           </div>
         </header>
 
-        {activeTab === 'overview' && (
-          <div className="overview-content">
-            {/* Stats / Quick Summary Cards */}
-            <div className="stats-grid">
-              <div className="stat-card">
-                <span className="stat-icon">🔋</span>
-                <div>
-                  <h3>Vehicle Battery SOH</h3>
-                  <p className="stat-value">94.5%</p>
-                  <span className="stat-sub">Optimal Condition</span>
-                </div>
-              </div>
-              <div className="stat-card">
-                <span className="stat-icon">🛠️</span>
-                <div>
-                  <h3>Active Service Requests</h3>
-                  <p className="stat-value">{bookingStatus ? '1' : '0'}</p>
-                  <span className="stat-sub">{bookingStatus ? bookingStatus.status : 'No active dispatches'}</span>
-                </div>
-              </div>
-              <div className="stat-card">
-                <span className="stat-icon">⚡</span>
-                <div>
-                  <h3>Nearby Chargers</h3>
-                  <p className="stat-value">14 Stations</p>
-                  <span className="stat-sub">Within 5 km radius</span>
-                </div>
-              </div>
-            </div>
+        <section className="content">
+          <p className="notice">
+            PROTOTYPE MODE · Locations are sample-only until an active job participant explicitly enables device GPS or demo updates. Role: <strong>{role}</strong>.
+          </p>
 
-            {/* Quick Action Panels matching Figma */}
-            <div className="action-panels">
-              <div className="panel-card">
-                <h3>Request Doorstep Mechanic</h3>
-                <p>Book certified local EV mechanics for scheduled maintenance, diagnostics, or repairs at your location.</p>
-                <button className="action-btn" onClick={() => setMechanicModalOpen(true)}>
-                  Book Mechanic Service
-                </button>
+          {activeTab === 'Executive Overview' && (
+            <>
+              <div className="hero">
+                <div>
+                  <span className="badge">Owner Portal</span>
+                  <h2>Owner executive overview</h2>
+                  <p>High-level view of EV-Care System business performance and governance.</p>
+                </div>
+                <div className="bolt">⚡</div>
               </div>
-              <div className="panel-card emergency-panel">
-                <h3>Emergency Roadside Assistance</h3>
-                <p>Request urgent tow truck dispatch or mobile battery rescue with live GPS tracking and ETA countdown.</p>
-                <button className="action-btn emergency" onClick={() => setEmergencyModalOpen(true)}>
-                  Request Emergency Help
-                </button>
-              </div>
-            </div>
 
-            {/* Active Service Status Banner if any */}
-            {bookingStatus && (
-              <div className="active-dispatch-banner">
-                <div className="banner-info">
-                  <span className="pulse-dot"></span>
-                  <div>
-                    <h4>Active Dispatch: {bookingStatus.id} ({bookingStatus.type})</h4>
-                    <p>Partner: <strong>{bookingStatus.partner}</strong> | Status: <strong>{bookingStatus.status}</strong> | ETA: <strong>{bookingStatus.eta}</strong></p>
+              {/* Stats */}
+              <div className="stats">
+                <div className="card">
+                  <div className="stat-label">Gross service value</div>
+                  <div className="stat-value">PKR 10,700</div>
+                  <div className="stat-sub">Sample transactions</div>
+                </div>
+                <div className="card">
+                  <div className="stat-label">Bookings</div>
+                  <div className="stat-value">{bookingStatus ? '4' : '3'}</div>
+                  <div className="stat-sub">Active & sample bookings</div>
+                </div>
+                <div className="card">
+                  <div className="stat-label">Branches</div>
+                  <div className="stat-value">1 active</div>
+                  <div className="stat-sub">2 planned</div>
+                </div>
+                <div className="card">
+                  <div className="stat-label">Team members</div>
+                  <div className="stat-value">4</div>
+                  <div className="stat-sub">Sample roster</div>
+                </div>
+              </div>
+
+              {/* Lower grid */}
+              <div className="lower">
+                <div className="card">
+                  <h3>Revenue trend</h3>
+                  <div className="chart" id="chart"></div>
+                  <p className="chart-note">Illustrative sample trend — not live financial data.</p>
+                </div>
+
+                <div className="card">
+                  <h3>Owner shortcuts & Quick Actions</h3>
+                  <div className="shortcut-row" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                    <button className="btn-primary" onClick={() => setMechanicModalOpen(true)}>Book Doorstep Mechanic</button>
+                    <button className="btn-chip is-active" onClick={() => setActiveTab('Live Tracking')}>Live tracking map</button>
+                    <button className="btn-chip" onClick={() => setActiveTab('Revenue')}>Revenue reports</button>
+                    <button className="btn-chip" onClick={() => setActiveTab('Audit Logs')}>Audit logs</button>
                   </div>
                 </div>
-                <button className="track-btn" onClick={() => setActiveTab('bookings')}>View Live Map</button>
               </div>
-            )}
-          </div>
-        )}
 
-        {activeTab === 'garage' && (
-          <div className="garage-content">
-            <div className="vehicle-card">
-              <div className="vehicle-header">
-                <h3>Tesla Model Y (Long Range)</h3>
-                <span className="badge">Primary EV</span>
-              </div>
-              <div className="vehicle-details">
-                <p><strong>License Plate:</strong> ABC-2026</p>
-                <p><strong>Battery Capacity:</strong> 75 kWh</p>
-                <p><strong>Current Mileage:</strong> 18,420 km</p>
-                <p><strong>Last Service Date:</strong> Nov 15, 2026</p>
-              </div>
-              <button className="action-btn secondary" onClick={() => alert('Vehicle issue form & diagnostic logs opened')}>
-                Log Maintenance Issue
-              </button>
-            </div>
-          </div>
-        )}
+              {bookingStatus && (
+                <div className="card" style={{ background: '#e8f0fe', border: '1px solid #2b8fe8' }}>
+                  <h3>Active Dispatch Notice: {bookingStatus.id}</h3>
+                  <p>Type: {bookingStatus.type} | Status: {bookingStatus.status} | Assigned: {bookingStatus.partner} | ETA: {bookingStatus.eta}</p>
+                </div>
+              )}
+            </>
+          )}
 
-        {activeTab === 'bookings' && (
-          <div className="bookings-content">
-            <h3>Active Bookings & Live GPS Tracking</h3>
-            {bookingStatus ? (
-              <div className="booking-item-card">
-                <div className="booking-item-header">
-                  <span><strong>ID:</strong> {bookingStatus.id}</span>
-                  <span className="status-badge active">{bookingStatus.status}</span>
+          {activeTab === 'Live Tracking' && (
+            <div className="card">
+              <h3>Live GPS Tracking & Route Navigation</h3>
+              <p style={{ color: 'var(--text-muted)', marginBottom: '16px' }}>Real-time location stream for dispatched technicians and tow vehicles.</p>
+              <div style={{ background: '#e2e8f0', height: '350px', borderRadius: '10px', position: 'relative', display: 'grid', placeItems: 'center' }}>
+                <div style={{ background: '#fff', padding: '12px 20px', borderRadius: '8px', boxShadow: '0 4px 12px rgba(0,0,0,0.1)' }}>
+                  📍 Active Provider: <strong>EcoRescue Unit #4</strong> (ETA: 12 mins) <br />
+                  <span style={{ fontSize: '12px', color: '#15803d' }}>● GPS Signal Stable (Lat: 31.4700, Long: 74.2700)</span>
                 </div>
-                <p><strong>Service Type:</strong> {bookingStatus.type}</p>
-                <p><strong>Assigned Unit:</strong> {bookingStatus.partner}</p>
-                <p><strong>Estimated Arrival:</strong> {bookingStatus.eta}</p>
-                <div className="mock-map">
-                  <div className="map-marker mechanic-marker" title="Mechanic Location">📍 Mechanic En Route (Lat: 31.47, Long: 74.27)</div>
-                  <div className="map-marker user-marker" title="Your Location">🏠 Your Breakdown Location</div>
-                </div>
-              </div>
-            ) : (
-              <p className="empty-text">No active bookings right now. Use the Executive Dashboard to request assistance.</p>
-            )}
-          </div>
-        )}
-
-        {activeTab === 'history' && (
-          <div className="history-content">
-            <h3>Service History & PDF Invoices</h3>
-            <div className="history-list">
-              <div className="history-item">
-                <div>
-                  <h4>Routine Battery Inspection & Terminal Cleanup</h4>
-                  <p>Date: Nov 20, 2026 • Workshop: Johar Town EV Garage</p>
-                </div>
-                <button className="download-btn" onClick={() => alert('Downloading official PDF Service Report & Invoice...')}>
-                  📥 Download Invoice (PDF)
-                </button>
               </div>
             </div>
-          </div>
-        )}
-      </main>
+          )}
+
+          {activeTab === 'EV Garage & Bookings' && (
+            <div className="card">
+              <h3>My EV Garage & Active Bookings</h3>
+              <p style={{ color: 'var(--text-muted)', marginBottom: '16px' }}>Manage your electric vehicles, battery health, and service appointments.</p>
+              <div style={{ display: 'grid', gap: '16px' }}>
+                <div style={{ padding: '16px', background: '#f8fafc', borderRadius: '10px', border: '1px solid var(--border)' }}>
+                  <h4>Tesla Model Y (Primary)</h4>
+                  <p>Battery SOH: 94.5% • Mileage: 18,420 km</p>
+                  <button className="btn-chip is-active" style={{ marginTop: '10px' }} onClick={() => setMechanicModalOpen(true)}>Book Service</button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {activeTab !== 'Executive Overview' && activeTab !== 'Live Tracking' && activeTab !== 'EV Garage & Bookings' && (
+            <div className="card">
+              <h3>{activeTab} Module</h3>
+              <p style={{ color: 'var(--text-muted)' }}>This is the designated module view for <strong>{activeTab}</strong> corresponding to the EV-Care V5 design specs.</p>
+            </div>
+          )}
+
+          <p className="chart-note">EV-Care-System V5 · 5 roles · GPS opt-in + demo updates · Secure backend required for production</p>
+        </section>
+      </div>
 
       {/* Emergency SOS Modal */}
       {emergencyModalOpen && (
-        <div className="modal-overlay">
-          <div className="modal-card">
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', display: 'grid', placeItems: 'center', zIndex: 1000 }}>
+          <div className="card" style={{ width: '100%', maxWidth: '440px' }}>
             <h2>🚨 Emergency Roadside Assistance</h2>
-            <p>Select your required emergency service and share your GPS location instantly.</p>
-            <form onSubmit={handleEmergencySubmit}>
-              <div className="form-group">
+            <p className="subtitle" style={{ marginBottom: '16px' }}>Select emergency service and share GPS coordinates.</p>
+            <form onSubmit={handleEmergencySubmit} style={{ display: 'grid', gap: '14px' }}>
+              <div className="field">
                 <label>Emergency Type</label>
-                <select value={emergencyType} onChange={(e) => setEmergencyType(e.target.value)}>
+                <select value={emergencyType} onChange={(e) => setEmergencyType(e.target.value)} style={{ padding: '10px', borderRadius: '8px', border: '1px solid var(--border)' }}>
                   <option value="Towing">Flatbed Towing Service</option>
                   <option value="Mobile Mechanic">Mobile Battery / Mechanic Rescue</option>
                 </select>
               </div>
-              <div className="form-group">
+              <div className="field">
                 <label>Issue Description</label>
                 <textarea 
-                  placeholder="Describe your breakdown situation (e.g. flat tire, battery failure...)" 
+                  rows="3" 
+                  placeholder="Describe your emergency breakdown..." 
                   value={issueDescription}
                   onChange={(e) => setIssueDescription(e.target.value)}
-                  rows="3"
+                  style={{ padding: '10px', borderRadius: '8px', border: '1px solid var(--border)' }}
                   required
                 />
               </div>
-              <div className="modal-actions">
-                <button type="button" className="cancel-btn" onClick={() => setEmergencyModalOpen(false)}>Cancel</button>
-                <button type="submit" className="submit-emergency-btn">Confirm & Dispatch</button>
+              <div style={{ display: 'flex', gap: '10px', marginTop: '10px' }}>
+                <button type="button" className="btn-chip" style={{ flex: 1 }} onClick={() => setEmergencyModalOpen(false)}>Cancel</button>
+                <button type="submit" className="btn-primary" style={{ flex: 1, background: '#dc2626' }}>Confirm & Dispatch</button>
               </div>
             </form>
           </div>
@@ -254,26 +268,26 @@ export default function Dashboard({ user, onLogout }) {
 
       {/* Mechanic Booking Modal */}
       {mechanicModalOpen && (
-        <div className="modal-overlay">
-          <div className="modal-card">
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', display: 'grid', placeItems: 'center', zIndex: 1000 }}>
+          <div className="card" style={{ width: '100%', maxWidth: '440px' }}>
             <h2>🛠️ Book Doorstep Mechanic</h2>
-            <p>Select issue details and schedule a certified technician to your location.</p>
-            <form onSubmit={handleMechanicSubmit}>
-              <div className="form-group">
+            <p className="subtitle" style={{ marginBottom: '16px' }}>Schedule certified EV technicians to your location.</p>
+            <form onSubmit={handleMechanicSubmit} style={{ display: 'grid', gap: '14px' }}>
+              <div className="field">
                 <label>Service Category</label>
-                <select>
+                <select style={{ padding: '10px', borderRadius: '8px', border: '1px solid var(--border)' }}>
                   <option>Periodic Maintenance & Diagnostics</option>
                   <option>Brake & Suspension Inspection</option>
                   <option>Charging Port Repair</option>
                 </select>
               </div>
-              <div className="form-group">
+              <div className="field">
                 <label>Preferred Date & Time</label>
-                <input type="datetime-local" required />
+                <input type="datetime-local" required style={{ padding: '10px', borderRadius: '8px', border: '1px solid var(--border)' }} />
               </div>
-              <div className="modal-actions">
-                <button type="button" className="cancel-btn" onClick={() => setMechanicModalOpen(false)}>Cancel</button>
-                <button type="submit" className="submit-emergency-btn">Submit Booking Request</button>
+              <div style={{ display: 'flex', gap: '10px', marginTop: '10px' }}>
+                <button type="button" className="btn-chip" style={{ flex: 1 }} onClick={() => setMechanicModalOpen(false)}>Cancel</button>
+                <button type="submit" className="btn-primary" style={{ flex: 1 }}>Submit Booking</button>
               </div>
             </form>
           </div>
