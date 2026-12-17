@@ -14,6 +14,11 @@ dist/
 build/
 .output/
 
+# Local database files
+*.db
+*.db-wal
+*.db-shm
+
 # Documentation and planning files not for source control
 sprint1.md
 *.docx
