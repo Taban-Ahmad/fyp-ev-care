@@ -554,6 +554,10 @@ function cancelRequest(req, res, label) {
 app.patch('/api/bookings/:id/cancel', authenticate, (req, res) => cancelRequest(req, res, 'Booking'));
 app.patch('/api/emergency/:id/cancel', authenticate, (req, res) => cancelRequest(req, res, 'Emergency request'));
 
-app.listen(PORT, () => {
-  console.log(`EV Care Server running on port ${PORT} (SQLite: ${DB_PATH})`);
-});
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`EV Care Server running on port ${PORT} (SQLite: ${DB_PATH})`);
+  });
+}
+
+module.exports = app;

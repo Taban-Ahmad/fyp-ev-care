@@ -73,17 +73,20 @@ export default function Dashboard({ user, onLogout }) {
 
   const loadRequests = useCallback(async () => {
     try {
-      const res = await fetch(`${API_BASE}/api/requests`, { headers: authHeaders });
+      const res = await fetch(`${API_BASE}/api/requests`, {
+        headers: { Authorization: `Bearer ${localStorage.getItem('ev_care_token')}` }
+      });
       if (res.ok) {
         const data = await res.json();
         setRequests(data.requests || []);
       }
-    } catch (err) {
+    } catch {
       /* backend offline - ignore for MVP */
     }
-  }, [token]);
+  }, []);
 
   useEffect(() => {
+    // eslint-disable-next-line react/set-state-in-effect
     loadRequests();
   }, [loadRequests]);
 
@@ -139,7 +142,7 @@ export default function Dashboard({ user, onLogout }) {
       } else {
         setMechanics(data.mechanics || []);
       }
-    } catch (err) {
+    } catch {
       setSearchError('Could not reach the server. Is the backend running?');
     } finally {
       setSearching(false);

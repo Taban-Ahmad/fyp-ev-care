@@ -1,21 +1,21 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import Auth from './components/Auth';
 import Dashboard from './components/Dashboard';
 import './App.css';
 
-function App() {
-  const [user, setUser] = useState(null);
+function readSavedUser() {
+  const saved = localStorage.getItem('ev_care_user');
+  if (!saved) return null;
+  try {
+    return JSON.parse(saved);
+  } catch {
+    localStorage.clear();
+    return null;
+  }
+}
 
-  useEffect(() => {
-    const savedUser = localStorage.getItem('ev_care_user');
-    if (savedUser) {
-      try {
-        setUser(JSON.parse(savedUser));
-      } catch (e) {
-        localStorage.clear();
-      }
-    }
-  }, []);
+function App() {
+  const [user, setUser] = useState(readSavedUser);
 
   const handleLoginSuccess = (userData) => {
     setUser(userData);

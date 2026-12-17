@@ -60,7 +60,7 @@ export default function Auth({ onLoginSuccess }) {
       });
       const data = await response.json();
       setSuccessMsg(data.message + (data.debugOtp ? ` (Debug OTP: ${data.debugOtp})` : ''));
-    } catch (err) {
+    } catch {
       setError('Failed to send password reset OTP');
     }
   };
