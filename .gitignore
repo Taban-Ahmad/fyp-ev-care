@@ -24,6 +24,10 @@ sprint1.md
 *.docx
 *.doc
 
+# Reference design archive / extraction
+files.zip
+extracted_ui/
+
 # OS files
 .DS_Store
 Thumbs.db
