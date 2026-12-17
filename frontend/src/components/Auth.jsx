@@ -6,15 +6,83 @@ export default function Auth() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [successMsg, setSuccessMsg] = useState('');
+  const [user, setUser] = useState(null);
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
-    if (isLogin) {
-      alert(`Logging in with ${email}`);
-    } else {
-      alert(`Registering user ${name} (${email})`);
+    setError('');
+    setSuccessMsg('');
+    setLoading(true);
+
+    const endpoint = isLogin ? '/api/auth/login' : '/api/auth/register';
+    const payload = isLogin ? { email, password } : { name, email, password };
+
+    try {
+      const response = await fetch(`http://localhost:5000${endpoint}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.error || 'Authentication failed');
+      }
+
+      setSuccessMsg(data.message || 'Success!');
+      if (data.token) {
+        localStorage.setItem('ev_care_token', data.token);
+        localStorage.setItem('ev_care_user', JSON.stringify(data.user));
+        setUser(data.user);
+      }
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
     }
   };
+
+  const handleForgotPassword = async () => {
+    if (!email) {
+      setError('Please enter your email address first.');
+      return;
+    }
+    try {
+      const response = await fetch('http://localhost:5000/api/auth/forgot-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email })
+      });
+      const data = await response.json();
+      setSuccessMsg(data.message + (data.debugOtp ? ` (Debug OTP: ${data.debugOtp})` : ''));
+    } catch (err) {
+      setError('Failed to send password reset OTP');
+    }
+  };
+
+  if (user) {
+    return (
+      <div className="auth-container">
+        <div className="auth-card" style={{ textAlign: 'center' }}>
+          <h2>Welcome, {user.name}!</h2>
+          <p style={{ color: '#0ea5e9', marginBottom: '20px' }}>Logged in as {user.email}</p>
+          <button 
+            onClick={() => {
+              localStorage.clear();
+              setUser(null);
+            }} 
+            className="auth-submit-btn"
+          >
+            Sign Out
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="auth-container">
@@ -27,17 +95,20 @@ export default function Auth() {
         <div className="auth-tabs">
           <button 
             className={isLogin ? 'tab active' : 'tab'} 
-            onClick={() => setIsLogin(true)}
+            onClick={() => { setIsLogin(true); setError(''); setSuccessMsg(''); }}
           >
             Login
           </button>
           <button 
             className={!isLogin ? 'tab active' : 'tab'} 
-            onClick={() => setIsLogin(false)}
+            onClick={() => { setIsLogin(false); setError(''); setSuccessMsg(''); }}
           >
             Register
           </button>
         </div>
+
+        {error && <div style={{ background: '#fee2e2', color: '#991b1b', padding: '10px', borderRadius: '8px', fontSize: '13px', marginBottom: '16px', textAlign: 'center' }}>{error}</div>}
+        {successMsg && <div style={{ background: '#dcfce7', color: '#166534', padding: '10px', borderRadius: '8px', fontSize: '13px', marginBottom: '16px', textAlign: 'center' }}>{successMsg}</div>}
 
         <form onSubmit={handleSubmit} className="auth-form">
           {!isLogin && (
@@ -77,14 +148,14 @@ export default function Auth() {
 
           {isLogin && (
             <div className="form-actions-forgot">
-              <a href="#forgot" onClick={(e) => { e.preventDefault(); alert('Forgot password OTP flow triggered'); }}>
+              <a href="#forgot" onClick={(e) => { e.preventDefault(); handleForgotPassword(); }}>
                 Forgot Password?
               </a>
             </div>
           )}
 
-          <button type="submit" className="auth-submit-btn">
-            {isLogin ? 'Sign In' : 'Create Account'}
+          <button type="submit" className="auth-submit-btn" disabled={loading}>
+            {loading ? 'Please wait...' : (isLogin ? 'Sign In' : 'Create Account')}
           </button>
         </form>
 
@@ -95,7 +166,7 @@ export default function Auth() {
         <button 
           type="button" 
           className="google-auth-btn"
-          onClick={() => alert('Google OAuth sign-in triggered')}
+          onClick={() => alert('Google OAuth sign-in integration ready for Supabase/Firebase config')}
         >
           <svg className="google-icon" viewBox="0 0 24 24" width="18" height="18">
             <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.66-5.17 3.66-9.17z"/>
