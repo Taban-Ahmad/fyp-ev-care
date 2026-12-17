@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import './Auth.css';
 
-export default function Auth() {
+export default function Auth({ onLoginSuccess }) {
   const [isLogin, setIsLogin] = useState(true);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -9,7 +9,6 @@ export default function Auth() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
-  const [user, setUser] = useState(null);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -37,7 +36,9 @@ export default function Auth() {
       if (data.token) {
         localStorage.setItem('ev_care_token', data.token);
         localStorage.setItem('ev_care_user', JSON.stringify(data.user));
-        setUser(data.user);
+        if (onLoginSuccess) {
+          onLoginSuccess(data.user);
+        }
       }
     } catch (err) {
       setError(err.message);
@@ -63,26 +64,6 @@ export default function Auth() {
       setError('Failed to send password reset OTP');
     }
   };
-
-  if (user) {
-    return (
-      <div className="auth-container">
-        <div className="auth-card" style={{ textAlign: 'center' }}>
-          <h2>Welcome, {user.name}!</h2>
-          <p style={{ color: '#0ea5e9', marginBottom: '20px' }}>Logged in as {user.email}</p>
-          <button 
-            onClick={() => {
-              localStorage.clear();
-              setUser(null);
-            }} 
-            className="auth-submit-btn"
-          >
-            Sign Out
-          </button>
-        </div>
-      </div>
-    );
-  }
 
   return (
     <div className="auth-container">

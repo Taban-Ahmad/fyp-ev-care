@@ -17,13 +17,17 @@ function App() {
     }
   }, []);
 
+  const handleLoginSuccess = (userData) => {
+    setUser(userData);
+  };
+
   const handleLogout = () => {
     localStorage.clear();
     setUser(null);
   };
 
   if (!user) {
-    return <Auth />;
+    return <Auth onLoginSuccess={handleLoginSuccess} />;
   }
 
   return <Dashboard user={user} onLogout={handleLogout} />;
