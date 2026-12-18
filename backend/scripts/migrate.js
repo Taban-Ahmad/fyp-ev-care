@@ -1,4 +1,7 @@
 require('dotenv').config({ quiet: true });
+if (process.env.DATABASE_URL_UNPOOLED) {
+  process.env.DATABASE_URL = process.env.DATABASE_URL_UNPOOLED;
+}
 const { migrate, close } = require('../db');
 
 migrate()
