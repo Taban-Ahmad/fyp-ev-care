@@ -1,18 +1,21 @@
-version: '3.8'
-
 services:
-  backend:
-    build: ./backend
+  postgres:
+    image: postgres:17-alpine
+    container_name: ev-care-postgres
+    restart: unless-stopped
     ports:
-      - "5000:5000"
+      - "5432:5432"
     environment:
-      - PORT=5000
-    restart: always
+      POSTGRES_USER: evcare
+      POSTGRES_PASSWORD: evcare
+      POSTGRES_DB: ev_care
+    volumes:
+      - ev_care_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U evcare -d ev_care"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
-  frontend:
-    build: ./frontend
-    ports:
-      - "80:80"
-    depends_on:
-      - backend
-    restart: always
+volumes:
+  ev_care_pgdata:

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import './Dashboard.css';
+import { apiFetch } from '../api';
 
-const API_BASE = 'http://localhost:5000';
 // Demo location (Lahore) a few km from seeded providers so tracking visibly progresses.
 const DEFAULT_LOCATION = { lat: 31.4500, lng: 74.2500 };
 
@@ -65,17 +65,9 @@ export default function Dashboard({ user, onLogout }) {
   const [errorMsg, setErrorMsg] = useState('');
   const [busyId, setBusyId] = useState(null);
 
-  const token = localStorage.getItem('ev_care_token');
-  const authHeaders = {
-    'Content-Type': 'application/json',
-    Authorization: `Bearer ${token}`
-  };
-
   const loadRequests = useCallback(async () => {
     try {
-      const res = await fetch(`${API_BASE}/api/requests`, {
-        headers: { Authorization: `Bearer ${localStorage.getItem('ev_care_token')}` }
-      });
+      const res = await apiFetch('/api/requests');
       if (res.ok) {
         const data = await res.json();
         setRequests(data.requests || []);
@@ -118,7 +110,7 @@ export default function Dashboard({ user, onLogout }) {
     setNotice('');
 
     const fetchMechanics = async (loc) => {
-      const res = await fetch(`${API_BASE}/api/mechanics?lat=${loc.lat}&lng=${loc.lng}`);
+      const res = await apiFetch(`/api/mechanics?lat=${loc.lat}&lng=${loc.lng}`, { auth: false });
       const data = await res.json();
       return { ok: res.ok, data };
     };
@@ -162,10 +154,9 @@ export default function Dashboard({ user, onLogout }) {
     setErrorMsg('');
     const veh = vehicles.find((v) => v.id === selectedVehicle);
     try {
-      const res = await fetch(`${API_BASE}/api/bookings`, {
+      const res = await apiFetch('/api/bookings', {
         method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({
+        body: {
           mechanicId: selectedMechanic.id,
           vehicle: `${veh.make} ${veh.model} (${veh.plate})`,
           category: issueCategory,
@@ -174,7 +165,7 @@ export default function Dashboard({ user, onLogout }) {
           address: address || null,
           lat: searchLocation.lat,
           lng: searchLocation.lng
-        })
+        }
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Booking failed');
@@ -198,16 +189,15 @@ export default function Dashboard({ user, onLogout }) {
     const veh = vehicles.find((v) => v.id === emergencyVehicle);
 
     const createEmergency = async (loc) => {
-      const res = await fetch(`${API_BASE}/api/emergency`, {
+      const res = await apiFetch('/api/emergency', {
         method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({
+        body: {
           emergencyType,
           vehicle: veh ? `${veh.make} ${veh.model} (${veh.plate})` : null,
           description: emergencyDescription,
           lat: loc.lat,
           lng: loc.lng
-        })
+        }
       });
       return { ok: res.ok, data: await res.json() };
     };
@@ -236,10 +226,9 @@ export default function Dashboard({ user, onLogout }) {
 
   const patch = async (url, body, successMsg) => {
     try {
-      const res = await fetch(`${API_BASE}${url}`, {
+      const res = await apiFetch(url, {
         method: 'PATCH',
-        headers: authHeaders,
-        body: body ? JSON.stringify(body) : undefined
+        body
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Update failed');
@@ -280,9 +269,8 @@ export default function Dashboard({ user, onLogout }) {
   const tickTracking = async (r) => {
     setBusyId(r.id);
     try {
-      const res = await fetch(`${API_BASE}/api/requests/${r.id}/tick`, {
-        method: 'POST',
-        headers: authHeaders
+      const res = await apiFetch(`/api/requests/${r.id}/tick`, {
+        method: 'POST'
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Tracking update failed');
@@ -420,7 +408,7 @@ export default function Dashboard({ user, onLogout }) {
         <header className="topbar">
           <div>
             <h1>EV Care Portal · {activeTab}</h1>
-            <div className="crumb">Sprint 1 MVP · SQLite-backed · Live tracking (simulated)</div>
+            <div className="crumb">Sprint 1 MVP · PostgreSQL-backed · Live tracking (simulated)</div>
           </div>
           <div className="topbar-right">
             <button className="btn-chip" style={{ background: '#fee2e2', color: '#dc2626', borderColor: '#f87171' }} onClick={() => setEmergencyModalOpen(true)}>
@@ -464,7 +452,7 @@ export default function Dashboard({ user, onLogout }) {
                 <div className="card">
                   <div className="stat-label">Platform Status</div>
                   <div className="stat-value">Online</div>
-                  <div className="stat-sub">SQLite + API active</div>
+                  <div className="stat-sub">PostgreSQL + API active</div>
                 </div>
               </div>
 

@@ -1,19 +1,47 @@
-require('dotenv').config();
+require('dotenv').config({ quiet: true });
+const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const { db, DB_PATH } = require('./db');
+const { OAuth2Client } = require('google-auth-library');
+const { one, many, run, transaction } = require('./db');
+const mailer = require('./mailer');
 
 const app = express();
-const PORT = process.env.PORT || 5000;
+const PORT = Number(process.env.PORT) || 5000;
 const JWT_SECRET = process.env.JWT_SECRET || 'ev_care_super_secret_jwt_key_2026';
+const ACCESS_TOKEN_TTL = process.env.ACCESS_TOKEN_TTL || '15m';
+const REFRESH_TOKEN_TTL_DAYS = Math.max(1, parseInt(process.env.REFRESH_TOKEN_TTL_DAYS || '30', 10));
+const OTP_TTL_MINUTES = 10;
+const OTP_MAX_ATTEMPTS = 5;
+const ROLES = ['owner', 'mechanic', 'partner'];
+const DEMO_PROFILE_BASE = { phone: '+92-300-0000000', city: 'Lahore' };
 
-app.use(cors());
+const defaultOrigins = [
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+  'http://localhost:4173',
+  'http://127.0.0.1:4173'
+];
+const envOrigins = (process.env.FRONTEND_URL || '')
+  .split(',')
+  .map((origin) => origin.trim().replace(/\/$/, ''))
+  .filter(Boolean);
+const allowedOrigins = new Set([...defaultOrigins, ...envOrigins]);
+
+app.set('trust proxy', 4);
+app.use(
+  cors({
+    origin(origin, callback) {
+      if (!origin || allowedOrigins.has(origin) || /^https:\/\/[a-z0-9-]+\.amplify\.app$/i.test(origin)) {
+        return callback(null, true);
+      }
+      return callback(null, false);
+    }
+  })
+);
 app.use(express.json());
-
-// Ephemeral OTP store (password reset only; not persisted by design)
-const otpStore = {};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -61,21 +89,19 @@ function parsePartner(row) {
   };
 }
 
-function getHistory(requestId) {
-  return db
-    .prepare('SELECT status, at FROM status_history WHERE request_id = ? ORDER BY id ASC')
-    .all(requestId);
+async function getHistory(requestId) {
+  return many('SELECT status, at FROM status_history WHERE request_id = $1 ORDER BY id ASC', [requestId]);
 }
 
-function addHistory(requestId, status) {
-  db.prepare('INSERT INTO status_history (request_id, status, at) VALUES (?, ?, ?)').run(
+async function addHistory(requestId, status) {
+  await run('INSERT INTO status_history (request_id, status, at) VALUES ($1, $2, $3)', [
     requestId,
     status,
     new Date().toISOString()
-  );
+  ]);
 }
 
-function hydrate(row) {
+async function hydrate(row) {
   if (!row) return null;
   return {
     id: row.id,
@@ -98,24 +124,161 @@ function hydrate(row) {
     invoiceAmount: row.invoice_amount,
     report: row.report ? JSON.parse(row.report) : null,
     createdAt: row.created_at,
-    history: getHistory(row.id)
+    history: await getHistory(row.id)
   };
 }
 
-function getRequestById(id) {
-  return hydrate(db.prepare('SELECT * FROM service_requests WHERE id = ?').get(id));
+async function getRequestById(id) {
+  return hydrate(await one('SELECT * FROM service_requests WHERE id = $1', [id]));
 }
 
-function authenticate(req, res, next) {
+function hashToken(value) {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+function parseUser(row) {
+  if (!row) return null;
+  let profile = null;
+  if (row.profile) {
+    try {
+      profile = JSON.parse(row.profile);
+    } catch (err) {
+      profile = null;
+    }
+  }
+  return {
+    id: row.id,
+    name: row.name,
+    email: row.email,
+    role: row.role,
+    profile,
+    createdAt: row.created_at
+  };
+}
+
+function normalizeEmail(value) {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
+
+function isValidEmail(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+function passwordPolicyError(password) {
+  if (typeof password !== 'string' || password.length < 8) {
+    return 'Password must be at least 8 characters long';
+  }
+  if (!/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) {
+    return 'Password must include at least one letter and one number';
+  }
+  return null;
+}
+
+function buildProfile(role, raw) {
+  const input = raw && typeof raw === 'object' ? raw : {};
+  const text = (value, fallback) => (typeof value === 'string' && value.trim() ? value.trim() : fallback);
+  const list = (value, fallback) => {
+    const items = Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : [];
+    const cleaned = items.map((item) => String(item).trim()).filter(Boolean);
+    return cleaned.length ? cleaned : fallback;
+  };
+
+  if (role === 'mechanic') {
+    return {
+      phone: text(input.phone, DEMO_PROFILE_BASE.phone),
+      city: text(input.city, DEMO_PROFILE_BASE.city),
+      orgName: text(input.orgName, 'EV Care Workshop'),
+      skills: list(input.skills, ['Periodic Maintenance & Diagnostics', 'Battery Health Check'])
+    };
+  }
+  if (role === 'partner') {
+    return {
+      phone: text(input.phone, DEMO_PROFILE_BASE.phone),
+      city: text(input.city, DEMO_PROFILE_BASE.city),
+      orgName: text(input.orgName, 'EV Rescue Partner'),
+      serviceTypes: list(input.serviceTypes, ['Towing', 'Mobile Mechanic'])
+    };
+  }
+  return {
+    phone: text(input.phone, DEMO_PROFILE_BASE.phone),
+    city: text(input.city, DEMO_PROFILE_BASE.city),
+    vehicleMake: text(input.vehicleMake, 'Demo'),
+    vehicleModel: text(input.vehicleModel, 'EV'),
+    vehicleYear: text(input.vehicleYear, '2024')
+  };
+}
+
+async function createSession(user, { rememberMe = false } = {}) {
+  const sessionId = crypto.randomUUID();
+  const refreshToken = crypto.randomBytes(48).toString('hex');
+  const days = rememberMe ? REFRESH_TOKEN_TTL_DAYS : 1;
+  const createdAt = new Date().toISOString();
+  const expiresAt = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
+
+  await run(
+    'INSERT INTO sessions (id, user_id, refresh_token_hash, created_at, expires_at) VALUES ($1, $2, $3, $4, $5)',
+    [sessionId, user.id, hashToken(refreshToken), createdAt, expiresAt]
+  );
+
+  const accessToken = jwt.sign(
+    { id: user.id, email: user.email, role: user.role, sid: sessionId },
+    JWT_SECRET,
+    { expiresIn: ACCESS_TOKEN_TTL }
+  );
+  const decoded = jwt.decode(accessToken);
+  return {
+    access_token: accessToken,
+    refresh_token: refreshToken,
+    expires_at: new Date(decoded.exp * 1000).toISOString(),
+    token: accessToken
+  };
+}
+
+async function authPayload(user, { rememberMe = false } = {}) {
+  return { ...(await createSession(user, { rememberMe })), user: parseUser(user) };
+}
+
+function canManageRequest(user, request) {
+  if (!user || !request) return false;
+  if (user.role === 'owner') return request.ownerId === user.id;
+  if (user.role === 'mechanic') return request.type === 'booking';
+  if (user.role === 'partner') return request.type === 'emergency';
+  return false;
+}
+
+async function authenticate(req, res, next) {
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : null;
   if (!token) return res.status(401).json({ error: 'Authentication required' });
   try {
-    req.user = jwt.verify(token, JWT_SECRET);
-    next();
+    const payload = jwt.verify(token, JWT_SECRET);
+    if (payload.purpose || !payload.sid) {
+      return res.status(401).json({ error: 'Invalid or expired token' });
+    }
+    const session = await one('SELECT * FROM sessions WHERE id = $1', [payload.sid]);
+    if (!session || session.revoked_at || session.user_id !== payload.id) {
+      return res.status(401).json({ error: 'Session has been revoked or expired' });
+    }
+    if (Date.parse(session.expires_at) <= Date.now()) {
+      return res.status(401).json({ error: 'Session has expired' });
+    }
+    const user = await one('SELECT * FROM users WHERE id = $1', [payload.id]);
+    if (!user) return res.status(401).json({ error: 'User no longer exists' });
+    req.user = { id: user.id, email: user.email, role: user.role, name: user.name, sid: session.id };
+    return next();
   } catch (err) {
     return res.status(401).json({ error: 'Invalid or expired token' });
   }
+}
+
+function requireRole(...roles) {
+  return (req, res, next) => {
+    if (!req.user) return res.status(401).json({ error: 'Authentication required' });
+    if (!roles.includes(req.user.role)) {
+      return res.status(403).json({ error: 'You do not have permission to access this resource' });
+    }
+    return next();
+  };
 }
 
 function newRequestId(prefix) {
@@ -126,111 +289,337 @@ function newRequestId(prefix) {
 // Health
 // ---------------------------------------------------------------------------
 app.get('/', (req, res) => {
-  res.json({ status: 'EV Care Backend API is running (Sprint 1)', db: DB_PATH });
+  res.json({ status: 'EV Care Backend API is running (Sprint 1)', db: 'postgres' });
 });
 
 // ---------------------------------------------------------------------------
-// Auth (LG-01 to LG-05)
+// Auth (LG-01 to LG-05, S1-1 to S1-4)
 // ---------------------------------------------------------------------------
 app.post('/api/auth/register', async (req, res) => {
   try {
-    const { name, email, password, role } = req.body;
+    const { name, password, profile } = req.body || {};
+    const email = normalizeEmail(req.body?.email);
+    const role = req.body?.role || 'owner';
+
     if (!name || !email || !password) {
       return res.status(400).json({ error: 'Name, email, and password are required' });
     }
+    if (!isValidEmail(email)) {
+      return res.status(400).json({ error: 'Please enter a valid email address' });
+    }
+    const policyError = passwordPolicyError(password);
+    if (policyError) return res.status(400).json({ error: policyError });
+    if (!ROLES.includes(role)) {
+      return res.status(400).json({ error: 'Role must be one of: EV Owner, Mechanic, Partner' });
+    }
 
-    const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
+    const existing = await one('SELECT id FROM users WHERE email = $1', [email]);
     if (existing) {
-      return res.status(409).json({ error: 'User already exists with this email' });
+      return res.status(409).json({ error: 'An account already exists with this email' });
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
-    const id = Date.now().toString();
-    const userRole = role || 'owner';
+    const id = crypto.randomUUID();
+    await run(
+      'INSERT INTO users (id, name, email, password, role, profile, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+      [
+        id,
+        name.trim(),
+        email,
+        hashedPassword,
+        role,
+        JSON.stringify(buildProfile(role, profile)),
+        new Date().toISOString()
+      ]
+    );
 
-    db.prepare(
-      'INSERT INTO users (id, name, email, password, role, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-    ).run(id, name, email, hashedPassword, userRole, new Date().toISOString());
-
-    const token = jwt.sign({ id, email }, JWT_SECRET, { expiresIn: '7d' });
-    res.status(201).json({
+    const user = await one('SELECT * FROM users WHERE id = $1', [id]);
+    return res.status(201).json({
       message: 'Registration successful',
-      token,
-      user: { id, name, email, role: userRole }
+      ...(await authPayload(user, { rememberMe: !!req.body?.rememberMe }))
     });
   } catch (err) {
-    res.status(500).json({ error: 'Server error during registration' });
+    return res.status(500).json({ error: 'Server error during registration' });
   }
 });
 
 app.post('/api/auth/login', async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const email = normalizeEmail(req.body?.email);
+    const { password } = req.body || {};
     if (!email || !password) {
       return res.status(400).json({ error: 'Email and password are required' });
     }
 
-    const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
-    if (!user) return res.status(401).json({ error: 'Invalid email or password' });
+    const user = await one('SELECT * FROM users WHERE email = $1', [email]);
+    if (!user || !user.password) {
+      return res.status(401).json({ error: 'Invalid email or password' });
+    }
 
     const isMatch = await bcrypt.compare(password, user.password);
     if (!isMatch) return res.status(401).json({ error: 'Invalid email or password' });
 
-    const token = jwt.sign({ id: user.id, email: user.email }, JWT_SECRET, { expiresIn: '7d' });
-    res.json({
+    return res.json({
       message: 'Login successful',
-      token,
-      user: { id: user.id, name: user.name, email: user.email, role: user.role }
+      ...(await authPayload(user, { rememberMe: !!req.body?.rememberMe }))
     });
   } catch (err) {
-    res.status(500).json({ error: 'Server error during login' });
+    return res.status(500).json({ error: 'Server error during login' });
   }
 });
 
-app.post('/api/auth/forgot-password', (req, res) => {
-  const { email } = req.body;
+app.post('/api/auth/refresh', async (req, res) => {
+  const { refreshToken } = req.body || {};
+  if (!refreshToken) return res.status(400).json({ error: 'A refresh token is required' });
+
+  const session = await one('SELECT * FROM sessions WHERE refresh_token_hash = $1', [hashToken(refreshToken)]);
+  if (!session || session.revoked_at || Date.parse(session.expires_at) <= Date.now()) {
+    return res.status(401).json({ error: 'Invalid or expired refresh token' });
+  }
+
+  const user = await one('SELECT * FROM users WHERE id = $1', [session.user_id]);
+  if (!user) return res.status(401).json({ error: 'User no longer exists' });
+
+  await run('UPDATE sessions SET revoked_at = $1 WHERE id = $2', [new Date().toISOString(), session.id]);
+  const rememberMe =
+    Date.parse(session.expires_at) - Date.parse(session.created_at) > 36 * 60 * 60 * 1000;
+  return res.json({ message: 'Token refreshed', ...(await authPayload(user, { rememberMe })) });
+});
+
+app.post('/api/auth/logout', authenticate, async (req, res) => {
+  const now = new Date().toISOString();
+  await run('UPDATE sessions SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL', [now, req.user.sid]);
+
+  const { refreshToken } = req.body || {};
+  if (refreshToken) {
+    await run(
+      'UPDATE sessions SET revoked_at = $1 WHERE refresh_token_hash = $2 AND user_id = $3 AND revoked_at IS NULL',
+      [now, hashToken(refreshToken), req.user.id]
+    );
+  }
+  res.json({ message: 'Logout successful' });
+});
+
+app.get('/api/auth/me', authenticate, async (req, res) => {
+  const user = await one('SELECT * FROM users WHERE id = $1', [req.user.id]);
+  res.json({ user: parseUser(user) });
+});
+
+app.post('/api/auth/forgot-password', async (req, res) => {
+  if (!mailer.isConfigured()) {
+    return res.status(503).json({ error: 'Email delivery is not configured on the server' });
+  }
+
+  const email = normalizeEmail(req.body?.email);
   if (!email) return res.status(400).json({ error: 'Email is required' });
 
-  const user = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
-  if (!user) {
-    return res.json({ message: 'If the email exists, an OTP has been sent.' });
-  }
+  const genericMessage = 'If the email is registered, a password reset OTP has been sent.';
+  const user = await one('SELECT * FROM users WHERE email = $1', [email]);
+  if (!user) return res.json({ message: genericMessage });
 
-  const otp = Math.floor(100000 + Math.random() * 900000).toString();
-  otpStore[email] = { otp, expiresAt: Date.now() + 10 * 60 * 1000 };
-  console.log(`[OTP] Generated for ${email}: ${otp}`);
-  res.json({ message: 'OTP sent to email successfully', debugOtp: otp });
+  try {
+    const otp = String(crypto.randomInt(100000, 1000000));
+    const now = Date.now();
+    await run('UPDATE reset_tokens SET consumed_at = $1 WHERE user_id = $2 AND consumed_at IS NULL', [
+      new Date(now).toISOString(),
+      user.id
+    ]);
+    await run(
+      'INSERT INTO reset_tokens (user_id, otp_hash, attempts, created_at, expires_at) VALUES ($1, $2, 0, $3, $4)',
+      [
+        user.id,
+        hashToken(otp),
+        new Date(now).toISOString(),
+        new Date(now + OTP_TTL_MINUTES * 60 * 1000).toISOString()
+      ]
+    );
+
+    await mailer.sendPasswordResetEmail(user.email, otp);
+    return res.json({ message: genericMessage });
+  } catch (err) {
+    return res.status(502).json({ error: 'Unable to send the password reset email. Please try again later.' });
+  }
 });
 
-app.post('/api/auth/verify-otp', (req, res) => {
-  const { email, otp } = req.body;
+app.post('/api/auth/verify-otp', async (req, res) => {
+  const email = normalizeEmail(req.body?.email);
+  const otp = req.body?.otp != null ? String(req.body.otp).trim() : '';
   if (!email || !otp) return res.status(400).json({ error: 'Email and OTP are required' });
 
-  const record = otpStore[email];
-  if (!record || record.otp !== otp || Date.now() > record.expiresAt) {
+  const user = await one('SELECT * FROM users WHERE email = $1', [email]);
+  if (!user) return res.status(400).json({ error: 'Invalid or expired OTP' });
+
+  const record = await one(
+    'SELECT * FROM reset_tokens WHERE user_id = $1 AND consumed_at IS NULL ORDER BY id DESC LIMIT 1',
+    [user.id]
+  );
+  if (!record || record.attempts >= OTP_MAX_ATTEMPTS || Date.parse(record.expires_at) <= Date.now()) {
     return res.status(400).json({ error: 'Invalid or expired OTP' });
   }
-  delete otpStore[email];
-  res.json({ message: 'OTP verified successfully' });
+
+  if (record.otp_hash !== hashToken(otp)) {
+    await run('UPDATE reset_tokens SET attempts = attempts + 1 WHERE id = $1', [record.id]);
+    return res.status(400).json({ error: 'Invalid or expired OTP' });
+  }
+
+  await run('UPDATE reset_tokens SET consumed_at = $1 WHERE id = $2', [new Date().toISOString(), record.id]);
+  const resetToken = jwt.sign({ purpose: 'password_reset', id: user.id }, JWT_SECRET, { expiresIn: '15m' });
+  return res.json({ message: 'OTP verified successfully', resetToken });
 });
 
-app.post('/api/auth/logout', (req, res) => {
-  res.json({ message: 'Logout successful' });
+app.post('/api/auth/reset-password', async (req, res) => {
+  try {
+    const { resetToken, newPassword, confirmPassword } = req.body || {};
+    if (!resetToken) return res.status(400).json({ error: 'A valid reset session is required' });
+
+    let payload;
+    try {
+      payload = jwt.verify(resetToken, JWT_SECRET);
+    } catch (err) {
+      return res.status(400).json({ error: 'Reset session is invalid or has expired' });
+    }
+    if (payload.purpose !== 'password_reset') {
+      return res.status(400).json({ error: 'Reset session is invalid or has expired' });
+    }
+
+    const policyError = passwordPolicyError(newPassword);
+    if (policyError) return res.status(400).json({ error: policyError });
+    if (newPassword !== confirmPassword) {
+      return res.status(400).json({ error: 'Passwords do not match' });
+    }
+
+    const user = await one('SELECT * FROM users WHERE id = $1', [payload.id]);
+    if (!user) return res.status(400).json({ error: 'Account no longer exists' });
+
+    const hashedPassword = await bcrypt.hash(newPassword, 10);
+    const now = new Date().toISOString();
+    await transaction(async (client) => {
+      await client.query('UPDATE users SET password = $1 WHERE id = $2', [hashedPassword, user.id]);
+      await client.query('UPDATE sessions SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL', [
+        now,
+        user.id
+      ]);
+      await client.query('UPDATE reset_tokens SET consumed_at = $1 WHERE user_id = $2 AND consumed_at IS NULL', [
+        now,
+        user.id
+      ]);
+    });
+
+    return res.json({ message: 'Password reset successful. Please sign in with your new password.' });
+  } catch (err) {
+    return res.status(500).json({ error: 'Server error during password reset' });
+  }
+});
+
+app.post('/api/auth/google', async (req, res) => {
+  const clientId = process.env.GOOGLE_CLIENT_ID;
+  if (!clientId) return res.status(503).json({ error: 'Google sign-in is not configured on the server' });
+
+  const credential = req.body?.credential;
+  if (!credential) return res.status(400).json({ error: 'Google credential is required' });
+
+  try {
+    const client = new OAuth2Client(clientId);
+    const ticket = await client.verifyIdToken({ idToken: credential, audience: clientId });
+    const payload = ticket.getPayload();
+    if (!payload || !payload.email || !payload.email_verified) {
+      return res.status(401).json({ error: 'Google account email could not be verified' });
+    }
+
+    const email = normalizeEmail(payload.email);
+    let user = await one('SELECT * FROM users WHERE google_id = $1', [payload.sub]);
+    if (!user) {
+      user = await one('SELECT * FROM users WHERE email = $1', [email]);
+      if (user) {
+        await run('UPDATE users SET google_id = $1 WHERE id = $2', [payload.sub, user.id]);
+        user = await one('SELECT * FROM users WHERE id = $1', [user.id]);
+      }
+    }
+
+    if (user) {
+      return res.json({
+        message: 'Login successful',
+        ...(await authPayload(user, { rememberMe: !!req.body?.rememberMe }))
+      });
+    }
+
+    const signupToken = jwt.sign(
+      {
+        purpose: 'google_signup',
+        googleId: payload.sub,
+        email,
+        name: payload.name || email.split('@')[0],
+        picture: payload.picture || null
+      },
+      JWT_SECRET,
+      { expiresIn: '10m' }
+    );
+    return res.json({ requiresRoleSelection: true, signupToken });
+  } catch (err) {
+    return res.status(401).json({ error: 'Google authentication failed. Please try again.' });
+  }
+});
+
+app.post('/api/auth/google/complete', async (req, res) => {
+  try {
+    const { signupToken, role, profile } = req.body || {};
+    if (!signupToken) return res.status(400).json({ error: 'Google sign-up session is required' });
+
+    let payload;
+    try {
+      payload = jwt.verify(signupToken, JWT_SECRET);
+    } catch (err) {
+      return res.status(401).json({ error: 'Google sign-up session expired. Please sign in with Google again.' });
+    }
+    if (payload.purpose !== 'google_signup') {
+      return res.status(401).json({ error: 'Google sign-up session is invalid' });
+    }
+    if (!ROLES.includes(role)) {
+      return res.status(400).json({ error: 'Please select a valid role' });
+    }
+
+    const email = normalizeEmail(payload.email);
+    const existing = await one('SELECT id FROM users WHERE email = $1', [email]);
+    if (existing) {
+      return res.status(409).json({ error: 'An account already exists with this email' });
+    }
+
+    const id = crypto.randomUUID();
+    await run(
+      'INSERT INTO users (id, name, email, password, role, google_id, profile, created_at) VALUES ($1, $2, $3, NULL, $4, $5, $6, $7)',
+      [
+        id,
+        payload.name || email.split('@')[0],
+        email,
+        role,
+        payload.googleId,
+        JSON.stringify(buildProfile(role, profile)),
+        new Date().toISOString()
+      ]
+    );
+
+    const user = await one('SELECT * FROM users WHERE id = $1', [id]);
+    return res.status(201).json({
+      message: 'Registration successful',
+      ...(await authPayload(user, { rememberMe: !!req.body?.rememberMe }))
+    });
+  } catch (err) {
+    return res.status(500).json({ error: 'Server error during Google sign-up' });
+  }
 });
 
 // ---------------------------------------------------------------------------
 // Mechanic search (BK-03)
 // ---------------------------------------------------------------------------
-app.get('/api/mechanics', (req, res) => {
+app.get('/api/mechanics', async (req, res) => {
   const lat = parseFloat(req.query.lat);
   const lng = parseFloat(req.query.lng);
   if (Number.isNaN(lat) || Number.isNaN(lng)) {
     return res.status(400).json({ error: 'A valid owner location (lat, lng) is required' });
   }
 
-  const results = db
-    .prepare('SELECT * FROM mechanics')
-    .all()
+  const rows = await many('SELECT * FROM mechanics');
+  const results = rows
     .map(parseMechanic)
     .map((m) => ({ ...m, distanceKm: Math.round(distanceKm(lat, lng, m.lat, m.lng) * 10) / 10 }))
     .filter((m) => m.distanceKm <= m.serviceRadiusKm && m.available)
@@ -239,19 +628,19 @@ app.get('/api/mechanics', (req, res) => {
   if (results.length === 0) {
     return res.status(404).json({ error: 'No mechanics currently serve your location', mechanics: [] });
   }
-  res.json({ mechanics: results });
+  return res.json({ mechanics: results });
 });
 
 // ---------------------------------------------------------------------------
 // Bookings (BK-04 to BK-08) - type 'booking'
 // ---------------------------------------------------------------------------
-app.post('/api/bookings', authenticate, (req, res) => {
+app.post('/api/bookings', authenticate, requireRole('owner'), async (req, res) => {
   const { mechanicId, vehicle, category, description, scheduledAt, address } = req.body;
   if (!mechanicId || !vehicle || !category || !description) {
     return res.status(400).json({ error: 'Mechanic, vehicle, category and description are required' });
   }
 
-  const mechanicRow = db.prepare('SELECT * FROM mechanics WHERE id = ?').get(mechanicId);
+  const mechanicRow = await one('SELECT * FROM mechanics WHERE id = $1', [mechanicId]);
   if (!mechanicRow) return res.status(404).json({ error: 'Selected mechanic not found' });
   const mechanic = parseMechanic(mechanicRow);
 
@@ -260,26 +649,56 @@ app.post('/api/bookings', authenticate, (req, res) => {
   const dist = distanceKm(mechanic.lat, mechanic.lng, ownerLat, ownerLng);
 
   const id = newRequestId('BK');
-  db.prepare(
+  await run(
     `INSERT INTO service_requests
       (id, owner_id, type, provider_id, provider_name, vehicle, category, description,
        scheduled_at, address, lat, lng, provider_lat, provider_lng, eta_minutes, status, created_at)
-     VALUES (?, ?, 'booking', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Requested', ?)`
-  ).run(
-    id, req.user.id, mechanic.id, mechanic.name, vehicle, category, description,
-    scheduledAt || null, address || null, ownerLat, ownerLng,
-    mechanic.lat, mechanic.lng, etaFromDistance(dist), new Date().toISOString()
+     VALUES ($1, $2, 'booking', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'Requested', $15)`,
+    [
+      id,
+      req.user.id,
+      mechanic.id,
+      mechanic.name,
+      vehicle,
+      category,
+      description,
+      scheduledAt || null,
+      address || null,
+      ownerLat,
+      ownerLng,
+      mechanic.lat,
+      mechanic.lng,
+      etaFromDistance(dist),
+      new Date().toISOString()
+    ]
   );
-  addHistory(id, 'Requested');
+  await addHistory(id, 'Requested');
 
-  res.status(201).json({ message: 'Booking request created', booking: getRequestById(id) });
+  return res.status(201).json({ message: 'Booking request created', booking: await getRequestById(id) });
 });
 
-app.get('/api/bookings', authenticate, (req, res) => {
-  const rows = db
-    .prepare("SELECT * FROM service_requests WHERE owner_id = ? AND type = 'booking' ORDER BY created_at DESC")
-    .all(req.user.id);
-  res.json({ bookings: rows.map(hydrate) });
+app.get('/api/bookings', authenticate, requireRole('owner'), async (req, res) => {
+  const rows = await many(
+    "SELECT * FROM service_requests WHERE owner_id = $1 AND type = 'booking' ORDER BY created_at DESC",
+    [req.user.id]
+  );
+  res.json({ bookings: await Promise.all(rows.map(hydrate)) });
+});
+
+// Mechanic dashboard: all booking requests so a mechanic account can accept/decline/complete jobs.
+app.get('/api/mechanic/bookings', authenticate, requireRole('mechanic'), async (req, res) => {
+  const rows = await many(
+    `SELECT sr.*, u.name AS owner_name, u.email AS owner_email
+     FROM service_requests sr JOIN users u ON u.id = sr.owner_id
+     WHERE sr.type = 'booking' ORDER BY sr.created_at DESC`
+  );
+  const bookings = await Promise.all(
+    rows.map(async (row) => ({
+      ...(await hydrate(row)),
+      owner: { name: row.owner_name, email: row.owner_email }
+    }))
+  );
+  res.json({ bookings });
 });
 
 // ---------------------------------------------------------------------------
@@ -287,7 +706,7 @@ app.get('/api/bookings', authenticate, (req, res) => {
 // ---------------------------------------------------------------------------
 const EMERGENCY_TYPES = ['Towing', 'Mobile Mechanic'];
 
-app.post('/api/emergency', authenticate, (req, res) => {
+app.post('/api/emergency', authenticate, requireRole('owner'), async (req, res) => {
   const { emergencyType, vehicle, description, lat, lng, address } = req.body;
 
   if (!EMERGENCY_TYPES.includes(emergencyType)) {
@@ -303,9 +722,8 @@ app.post('/api/emergency', authenticate, (req, res) => {
   }
 
   // RA-03: match nearest available partner that offers this emergency type
-  const candidates = db
-    .prepare('SELECT * FROM partners')
-    .all()
+  const partnerRows = await many('SELECT * FROM partners');
+  const candidates = partnerRows
     .map(parsePartner)
     .map((p) => ({ ...p, distanceKm: distanceKm(ownerLat, ownerLng, p.lat, p.lng) }))
     .filter(
@@ -320,45 +738,81 @@ app.post('/api/emergency', authenticate, (req, res) => {
   const partner = candidates[0];
   const id = newRequestId('RSA');
 
-  db.prepare(
+  await run(
     `INSERT INTO service_requests
       (id, owner_id, type, provider_id, provider_name, vehicle, emergency_type, description,
        address, lat, lng, provider_lat, provider_lng, eta_minutes, status, created_at)
-     VALUES (?, ?, 'emergency', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Accepted', ?)`
-  ).run(
-    id, req.user.id, partner.id, partner.name, vehicle || null, emergencyType, description,
-    address || null, ownerLat, ownerLng, partner.lat, partner.lng,
-    etaFromDistance(partner.distanceKm), new Date().toISOString()
+     VALUES ($1, $2, 'emergency', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'Accepted', $14)`,
+    [
+      id,
+      req.user.id,
+      partner.id,
+      partner.name,
+      vehicle || null,
+      emergencyType,
+      description,
+      address || null,
+      ownerLat,
+      ownerLng,
+      partner.lat,
+      partner.lng,
+      etaFromDistance(partner.distanceKm),
+      new Date().toISOString()
+    ]
   );
-  addHistory(id, 'Requested');
-  addHistory(id, 'Accepted');
+  await addHistory(id, 'Requested');
+  await addHistory(id, 'Accepted');
 
-  res.status(201).json({ message: 'Emergency request dispatched', request: getRequestById(id) });
+  return res.status(201).json({ message: 'Emergency request dispatched', request: await getRequestById(id) });
+});
+
+// ---------------------------------------------------------------------------
+// Partner dashboard: all emergency requests so a partner account can manage jobs.
+// ---------------------------------------------------------------------------
+app.get('/api/partner/emergencies', authenticate, requireRole('partner'), async (req, res) => {
+  const rows = await many(
+    `SELECT sr.*, u.name AS owner_name, u.email AS owner_email
+     FROM service_requests sr JOIN users u ON u.id = sr.owner_id
+     WHERE sr.type = 'emergency' ORDER BY sr.created_at DESC`
+  );
+  const emergencies = await Promise.all(
+    rows.map(async (row) => ({
+      ...(await hydrate(row)),
+      owner: { name: row.owner_name, email: row.owner_email }
+    }))
+  );
+  res.json({ emergencies });
 });
 
 // ---------------------------------------------------------------------------
 // Unified requests + live tracking (shared by bookings & emergency)
 // ---------------------------------------------------------------------------
-app.get('/api/requests', authenticate, (req, res) => {
-  const rows = db
-    .prepare('SELECT * FROM service_requests WHERE owner_id = ? ORDER BY created_at DESC')
-    .all(req.user.id);
-  res.json({ requests: rows.map(hydrate) });
+app.get('/api/requests', authenticate, requireRole('owner'), async (req, res) => {
+  const rows = await many('SELECT * FROM service_requests WHERE owner_id = $1 ORDER BY created_at DESC', [
+    req.user.id
+  ]);
+  res.json({ requests: await Promise.all(rows.map(hydrate)) });
 });
 
-app.get('/api/requests/:id', authenticate, (req, res) => {
-  const request = getRequestById(req.params.id);
+app.get('/api/requests/:id', authenticate, async (req, res) => {
+  const request = await getRequestById(req.params.id);
   if (!request) return res.status(404).json({ error: 'Request not found' });
-  res.json({ request });
+  if (!canManageRequest(req.user, request)) {
+    return res.status(403).json({ error: 'You do not have permission to view this request' });
+  }
+  return res.json({ request });
 });
 
 // GET live tracking snapshot
-app.get('/api/requests/:id/tracking', authenticate, (req, res) => {
-  const request = getRequestById(req.params.id);
+app.get('/api/requests/:id/tracking', authenticate, async (req, res) => {
+  const request = await getRequestById(req.params.id);
   if (!request) return res.status(404).json({ error: 'Request not found' });
+  if (!canManageRequest(req.user, request)) {
+    return res.status(403).json({ error: 'You do not have permission to view this request' });
+  }
   if (!request.location) return res.status(409).json({ error: 'Request has no shared location' });
 
-  res.json({
+  return res.json({
     tracking: {
       id: request.id,
       type: request.type,
@@ -372,9 +826,12 @@ app.get('/api/requests/:id/tracking', authenticate, (req, res) => {
 });
 
 // POST simulate provider movement toward owner (demo tick; real GPS stream in future)
-app.post('/api/requests/:id/tick', authenticate, (req, res) => {
-  const request = getRequestById(req.params.id);
+app.post('/api/requests/:id/tick', authenticate, async (req, res) => {
+  const request = await getRequestById(req.params.id);
   if (!request) return res.status(404).json({ error: 'Request not found' });
+  if (!canManageRequest(req.user, request)) {
+    return res.status(403).json({ error: 'You do not have permission to manage this request' });
+  }
   if (!request.location || !request.providerLocation) {
     return res.status(409).json({ error: 'Request has no trackable provider location' });
   }
@@ -403,19 +860,20 @@ app.post('/api/requests/:id/tick', authenticate, (req, res) => {
   if (remaining === 0) {
     if (!['In progress', 'Completed'].includes(status)) {
       status = 'Arrived';
-      addHistory(request.id, 'Arrived');
+      await addHistory(request.id, 'Arrived');
     }
   } else if (status === 'Accepted') {
     status = 'En route';
-    addHistory(request.id, 'En route');
+    await addHistory(request.id, 'En route');
   }
 
-  db.prepare(
-    'UPDATE service_requests SET provider_lat = ?, provider_lng = ?, eta_minutes = ?, status = ? WHERE id = ?'
-  ).run(nLat, nLng, eta, status, request.id);
+  await run(
+    'UPDATE service_requests SET provider_lat = $1, provider_lng = $2, eta_minutes = $3, status = $4 WHERE id = $5',
+    [nLat, nLng, eta, status, request.id]
+  );
 
-  const updated = getRequestById(request.id);
-  res.json({
+  const updated = await getRequestById(request.id);
+  return res.json({
     tracking: {
       id: updated.id,
       type: updated.type,
@@ -436,12 +894,12 @@ const VALID_STATUSES = [
   'In progress', 'Completed', 'Cancelled'
 ];
 
-function buildInvoice(request) {
+async function buildInvoice(request) {
   let serviceCharge = 1500;
   let travelCharge = 300;
 
   if (request.type === 'booking') {
-    const mech = db.prepare('SELECT base_fee FROM mechanics WHERE id = ?').get(request.providerId);
+    const mech = await one('SELECT base_fee FROM mechanics WHERE id = $1', [request.providerId]);
     serviceCharge = mech ? mech.base_fee : serviceCharge;
   } else {
     serviceCharge = 2500;
@@ -458,11 +916,14 @@ function buildInvoice(request) {
   };
 }
 
-app.patch('/api/bookings/:id/status', authenticate, (req, res) => {
+app.patch('/api/bookings/:id/status', authenticate, async (req, res) => {
   const { status, completionNotes } = req.body;
-  const request = getRequestById(req.params.id);
+  const request = await getRequestById(req.params.id);
   if (!request) return res.status(404).json({ error: 'Booking not found' });
   if (request.type !== 'booking') return res.status(409).json({ error: 'Not a booking request' });
+  if (!canManageRequest(req.user, request)) {
+    return res.status(403).json({ error: 'You do not have permission to update this booking' });
+  }
 
   if (!VALID_STATUSES.includes(status)) {
     return res.status(400).json({ error: `Status must be one of: ${VALID_STATUSES.join(', ')}` });
@@ -475,28 +936,32 @@ app.patch('/api/bookings/:id/status', authenticate, (req, res) => {
   }
 
   if (status === 'Completed') {
-    const invoice = buildInvoice(request);
+    const invoice = await buildInvoice(request);
     const report = {
       summary: completionNotes,
       completedAt: invoice.generatedAt,
       invoice
     };
-    db.prepare(
-      'UPDATE service_requests SET status = ?, completion_notes = ?, invoice_amount = ?, report = ? WHERE id = ?'
-    ).run(status, completionNotes, invoice.total, JSON.stringify(report), request.id);
+    await run(
+      'UPDATE service_requests SET status = $1, completion_notes = $2, invoice_amount = $3, report = $4 WHERE id = $5',
+      [status, completionNotes, invoice.total, JSON.stringify(report), request.id]
+    );
   } else {
-    db.prepare('UPDATE service_requests SET status = ? WHERE id = ?').run(status, request.id);
+    await run('UPDATE service_requests SET status = $1 WHERE id = $2', [status, request.id]);
   }
-  addHistory(request.id, status);
+  await addHistory(request.id, status);
 
-  res.json({ message: `Booking ${status.toLowerCase()}`, booking: getRequestById(request.id) });
+  return res.json({ message: `Booking ${status.toLowerCase()}`, booking: await getRequestById(request.id) });
 });
 
-app.patch('/api/emergency/:id/status', authenticate, (req, res) => {
+app.patch('/api/emergency/:id/status', authenticate, async (req, res) => {
   const { status, completionNotes } = req.body;
-  const request = getRequestById(req.params.id);
+  const request = await getRequestById(req.params.id);
   if (!request) return res.status(404).json({ error: 'Emergency request not found' });
   if (request.type !== 'emergency') return res.status(409).json({ error: 'Not an emergency request' });
+  if (!canManageRequest(req.user, request)) {
+    return res.status(403).json({ error: 'You do not have permission to update this request' });
+  }
 
   if (!VALID_STATUSES.includes(status)) {
     return res.status(400).json({ error: `Status must be one of: ${VALID_STATUSES.join(', ')}` });
@@ -509,55 +974,64 @@ app.patch('/api/emergency/:id/status', authenticate, (req, res) => {
   }
 
   if (status === 'Completed') {
-    const invoice = buildInvoice(request);
+    const invoice = await buildInvoice(request);
     const report = {
       summary: completionNotes,
       completedAt: invoice.generatedAt,
       invoice
     };
-    db.prepare(
-      'UPDATE service_requests SET status = ?, completion_notes = ?, invoice_amount = ?, report = ? WHERE id = ?'
-    ).run(status, completionNotes, invoice.total, JSON.stringify(report), request.id);
+    await run(
+      'UPDATE service_requests SET status = $1, completion_notes = $2, invoice_amount = $3, report = $4 WHERE id = $5',
+      [status, completionNotes, invoice.total, JSON.stringify(report), request.id]
+    );
   } else {
-    db.prepare('UPDATE service_requests SET status = ? WHERE id = ?').run(status, request.id);
+    await run('UPDATE service_requests SET status = $1 WHERE id = $2', [status, request.id]);
   }
-  addHistory(request.id, status);
+  await addHistory(request.id, status);
 
-  res.json({ message: `Emergency request ${status.toLowerCase()}`, request: getRequestById(request.id) });
+  return res.json({ message: `Emergency request ${status.toLowerCase()}`, request: await getRequestById(request.id) });
 });
 
-app.patch('/api/bookings/:id/reschedule', authenticate, (req, res) => {
+app.patch('/api/bookings/:id/reschedule', authenticate, async (req, res) => {
   const { scheduledAt } = req.body;
-  const request = getRequestById(req.params.id);
+  const request = await getRequestById(req.params.id);
   if (!request) return res.status(404).json({ error: 'Booking not found' });
+  if (req.user.role !== 'owner' || request.ownerId !== req.user.id) {
+    return res.status(403).json({ error: 'You do not have permission to reschedule this booking' });
+  }
   if (!scheduledAt) return res.status(400).json({ error: 'A new date and time is required' });
   if (['In progress', 'Completed', 'Cancelled'].includes(request.status)) {
     return res.status(409).json({ error: 'This booking can no longer be rescheduled' });
   }
 
-  db.prepare('UPDATE service_requests SET scheduled_at = ? WHERE id = ?').run(scheduledAt, request.id);
-  addHistory(request.id, 'Rescheduled');
-  res.json({ message: 'Booking rescheduled', booking: getRequestById(request.id) });
+  await run('UPDATE service_requests SET scheduled_at = $1 WHERE id = $2', [scheduledAt, request.id]);
+  await addHistory(request.id, 'Rescheduled');
+  return res.json({ message: 'Booking rescheduled', booking: await getRequestById(request.id) });
 });
 
-function cancelRequest(req, res, label) {
-  const request = getRequestById(req.params.id);
+async function cancelRequest(req, res, label) {
+  const request = await getRequestById(req.params.id);
   if (!request) return res.status(404).json({ error: `${label} not found` });
+  if (req.user.role !== 'owner' || request.ownerId !== req.user.id) {
+    return res.status(403).json({ error: `You do not have permission to cancel this ${label.toLowerCase()}` });
+  }
   if (['In progress', 'Completed', 'Cancelled'].includes(request.status)) {
     return res.status(409).json({ error: `This ${label.toLowerCase()} can no longer be cancelled` });
   }
-  db.prepare("UPDATE service_requests SET status = 'Cancelled' WHERE id = ?").run(request.id);
-  addHistory(request.id, 'Cancelled');
-  res.json({ message: `${label} cancelled`, request: getRequestById(request.id) });
+  await run("UPDATE service_requests SET status = 'Cancelled' WHERE id = $1", [request.id]);
+  await addHistory(request.id, 'Cancelled');
+  return res.json({ message: `${label} cancelled`, request: await getRequestById(request.id) });
 }
 
 app.patch('/api/bookings/:id/cancel', authenticate, (req, res) => cancelRequest(req, res, 'Booking'));
-app.patch('/api/emergency/:id/cancel', authenticate, (req, res) => cancelRequest(req, res, 'Emergency request'));
+app.patch('/api/emergency/:id/cancel', authenticate, (req, res) =>
+  cancelRequest(req, res, 'Emergency request')
+);
 
-if (require.main === module) {
-  app.listen(PORT, () => {
-    console.log(`EV Care Server running on port ${PORT} (SQLite: ${DB_PATH})`);
-  });
-}
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  console.error('Unhandled API error:', err.message);
+  return res.status(500).json({ error: 'Internal server error' });
+});
 
 module.exports = app;

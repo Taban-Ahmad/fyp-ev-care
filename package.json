@@ -1,13 +1,17 @@
 {
   "name": "fyp-ev-care",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "private": true,
+  "description": "EV Care - EV owner, mechanic and roadside partner platform",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "build": "npm run build --prefix frontend",
+    "amplify:build": "adapter-nodejs build --entrypoint backend/server.js --route /api --static-dir frontend/dist",
+    "test": "npm test --prefix backend",
+    "lint": "npm run lint --prefix frontend",
+    "migrate": "npm run migrate --prefix backend"
   },
-  "keywords": [],
-  "author": "",
   "license": "ISC",
-  "type": "commonjs"
+  "devDependencies": {
+    "@aws-amplifygen3/adapter-nodejs": "^1.0.0"
+  }
 }

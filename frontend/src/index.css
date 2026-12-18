@@ -59,8 +59,15 @@ button, input, select { font: inherit; }
 }
 .btn-chip.is-active { background: var(--brand-dark); color: #fff; }
 
-.field { display: flex; flex-direction: column; gap: 6px; }
+.field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .field label { font-size: 13px; font-weight: 600; color: var(--text-main); }
+.field input,
+.field select,
+.field textarea {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
 .field input {
   padding: 12px 14px;
   border: 1px solid var(--border);
